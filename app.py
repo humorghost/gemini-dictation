@@ -635,6 +635,16 @@ def _non_space_char_count(text):
     return len(re.sub(r"\s+", "", str(text or "")))
 
 
+def _clear_batch_split_state():
+    st.session_state["batch_split_started"] = False
+    st.session_state["batch_split_working_lines"] = []
+    st.session_state["batch_split_targets"] = []
+    st.session_state["batch_split_position"] = 0
+    for key in list(st.session_state.keys()):
+        if key.startswith("batch_split_editor_"):
+            st.session_state.pop(key, None)
+
+
 @st.dialog("📝 長句批次斷句", width="large")
 def _render_batch_split_dialog(main_language):
     """以人工插入換行處理長字幕；只允許換行，不能更改原始字串。"""
@@ -643,6 +653,7 @@ def _render_batch_split_dialog(main_language):
         threshold = st.slider("長句門檻（不含空白字元）", 5, 35, 20, 1, key="batch_split_threshold")
 
         if st.button("開始批次斷句", type="primary", use_container_width=True):
+            _clear_batch_split_state()
             source_text = st.session_state.get("editable_text", "")
             lines = source_text.splitlines()
             target_indices = [
@@ -650,6 +661,7 @@ def _render_batch_split_dialog(main_language):
                 if _long_sentence_language(main_language, line)
                 and _non_space_char_count(line) >= threshold
             ]
+            st.session_state["batch_split_run_id"] = st.session_state.get("batch_split_run_id", 0) + 1
             st.session_state["batch_split_working_lines"] = lines
             st.session_state["batch_split_targets"] = target_indices
             st.session_state["batch_split_position"] = 0
@@ -657,13 +669,15 @@ def _render_batch_split_dialog(main_language):
             st.session_state["batch_split_threshold_used"] = threshold
             st.rerun()
         if st.button("取消", use_container_width=True):
-            st.session_state["batch_split_started"] = False
+            _clear_batch_split_state()
             st.rerun()
         return
 
     lines = st.session_state.get("batch_split_working_lines", [])
     targets = st.session_state.get("batch_split_targets", [])
     position = st.session_state.get("batch_split_position", 0)
+    run_id = st.session_state.get("batch_split_run_id", 0)
+
     if position >= len(targets):
         st.success(f"所有符合條件的長句已處理完成（共 {len(targets)} 句）。")
         st.caption("按完成後才會將斷句結果套用到原本的處理結果；取消則不會改動原文。")
@@ -673,35 +687,31 @@ def _render_batch_split_dialog(main_language):
                 final_text = "\n".join(lines)
                 st.session_state["editable_text"] = final_text
                 st.session_state["editable_text_widget"] = final_text
-                st.session_state["batch_split_started"] = False
-                st.session_state["batch_split_working_lines"] = []
-                st.session_state["batch_split_targets"] = []
-                st.session_state["batch_split_position"] = 0
+                _clear_batch_split_state()
                 st.rerun()
         with col_cancel:
             if st.button("取消並放棄", use_container_width=True):
-                st.session_state["batch_split_started"] = False
-                st.session_state["batch_split_working_lines"] = []
-                st.session_state["batch_split_targets"] = []
-                st.session_state["batch_split_position"] = 0
+                _clear_batch_split_state()
                 st.rerun()
         return
 
     line_index = targets[position]
     original_line = lines[line_index]
+    editor_key = f"batch_split_editor_{run_id}_{position}"
     st.progress((position + 1) / max(len(targets), 1))
     st.markdown(f"**第 {position + 1} / {len(targets)} 句**　｜　門檻：{st.session_state.get('batch_split_threshold_used', 20)} 字")
     st.warning("本功能僅供斷句使用，請勿刪除、修改或新增文字。")
-    st.text_area("在想斷句的地方按 Enter 換行", value=original_line, key=f"batch_split_editor_{position}", height=160)
+    st.text_area("在想斷句的地方按 Enter 換行", value=original_line, key=editor_key, height=160)
 
-    edited = st.session_state.get(f"batch_split_editor_{position}", original_line)
+    edited = st.session_state.get(editor_key, original_line)
+    parts = [part for part in edited.replace("\r", "").split("\n")]
     normalized = edited.replace("\r", "").replace("\n", "")
     original_normalized = original_line.replace("\r", "").replace("\n", "")
-    valid = normalized == original_normalized and all(
-        part != "" for part in edited.replace("\r", "").split("\n")
-    )
+    valid = normalized == original_normalized and all(part.strip() != "" for part in parts)
     if not valid:
         st.error("內容與原句不同或包含空白段落。請只插入換行，並完整保留所有原文字。")
+    elif len(parts) > 1:
+        st.caption(f"目前預計將此句拆成 {len(parts)} 行。")
 
     def move_to(next_position):
         st.session_state["batch_split_position"] = max(0, min(next_position, len(targets)))
@@ -723,10 +733,7 @@ def _render_batch_split_dialog(main_language):
             st.rerun()
     with c_cancel:
         if st.button("取消並退出", use_container_width=True):
-            st.session_state["batch_split_started"] = False
-            st.session_state["batch_split_working_lines"] = []
-            st.session_state["batch_split_targets"] = []
-            st.session_state["batch_split_position"] = 0
+            _clear_batch_split_state()
             st.rerun()
 
 
@@ -1286,7 +1293,7 @@ def _v7_remap_edited_text(
         result.append({
             "start_sec": float(seg["start_sec"]),
             "end_sec": float(seg["end_sec"]),
-            "text": traditionalize_text(text),
+            "text": text,
             "estimated": False,
             "unknown_text": False,
         })
@@ -1336,7 +1343,7 @@ def _v7_remap_edited_text(
                 e = left + (k + 1) * duration
                 result.append({
                     "start_sec": s, "end_sec": e,
-                    "text": traditionalize_text(new_lines[j1 + k]),
+                    "text": new_lines[j1 + k],
                     "estimated": True, "unknown_text": True,
                 })
                 estimated_count += 1
@@ -1423,7 +1430,7 @@ def _v7_remap_edited_text(
             local_segments.append({
                 "start_sec": s,
                 "end_sec": e,
-                "text": traditionalize_text(line),
+                "text": line,
                 "estimated": line_estimated,
                 "unknown_text": line_estimated,
             })
@@ -1779,6 +1786,7 @@ else:
                     help="挑出過長的字幕逐句檢視，手動按 Enter 斷句。",
                     use_container_width=True,
                 ):
+                    _clear_batch_split_state()
                     _render_batch_split_dialog(subtitle_main_language)
                 elif st.session_state.get("batch_split_started"):
                     _render_batch_split_dialog(subtitle_main_language)
@@ -1932,8 +1940,8 @@ else:
                 if remapped:
                     st.session_state["subtitle_segments"] = remapped
                     st.session_state["srt_data"] = segments_to_srt(remapped)
-                st.session_state["subtitle_confirmed_text"] = current_edited
-                st.session_state["subtitle_last_calibrated_text"] = current_edited
+                    st.session_state["subtitle_confirmed_text"] = current_edited
+                    st.session_state["subtitle_last_calibrated_text"] = current_edited
                 st.rerun()
 
             if not subtitle_dirty:
@@ -2007,14 +2015,14 @@ else:
                         ensure_ascii=False,
                         indent=2,
                     )
-                    st.download_button(
-                        label="🧾 下載 Transcribe 原始資料 (.json)",
-                        data=raw_json,
-                        file_name="transcribe_raw.json",
-                        mime="application/json",
-                        use_container_width=True,
-                        help="包含每個音訊分段的完整 Transcribe 回應與分段起始偏移，可用於檢查逐字時間標註。",
-                    )
+                    # st.download_button(
+                    #     label="🧾 下載 Transcribe 原始資料 (.json)",
+                    #     data=raw_json,
+                    #     file_name="transcribe_raw.json",
+                    #     mime="application/json",
+                    #     use_container_width=True,
+                    #     help="包含每個音訊分段的完整 Transcribe 回應與分段起始偏移，可用於檢查逐字時間標註。",
+                    # )
 
             # 一般模式：TXT +（視情況）Markdown
             else:
