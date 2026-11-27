@@ -11,6 +11,10 @@ import hashlib
 from pathlib import Path
 from pydub import AudioSegment
 from opencc_purepy import OpenCC
+try:
+    import jieba
+except ImportError:
+    jieba = None
 
 # 嘗試自動從環境變數讀取 API Key
 default_key = os.environ.get("GEMINI_API_KEY", "")
@@ -40,8 +44,8 @@ st.markdown("---")
 with st.sidebar:
     st.header("⚙️ 系統設定")
     api_key = st.text_input(
-        "Gemini API Key", 
-        value=default_key, 
+        "Gemini API Key",
+        value=default_key,
         type="password",
         placeholder="請輸入你的 API Key"
     )
@@ -60,12 +64,14 @@ with st.sidebar:
     # 動態聯動：根據不同的處理模式，提供對應的排版風格選項
     st.markdown("---")
     st.header("📐 排版風格")
-    
+
     srt_start_offset = 0.0
     srt_end_offset = 0.2
     srt_gap_threshold = 0.5
-    subtitle_max_chars = 14
     subtitle_main_language = "🇹🇼 中文"
+    auto_split_enabled = False
+    auto_split_trigger_chars = 18
+    auto_split_min_chars = 6
 
     if task_mode == "逐字稿":
         output_mode = st.radio(
@@ -76,49 +82,65 @@ with st.sidebar:
                 "影視字幕",
             ],
         )
-        
-        # 🎬 如果選到影視字幕，保留時間微調設定
+
+        # 🎬 如果選到影視字幕，保留時間微調與自動斷句設定
         if output_mode == "影視字幕":
             st.markdown("🎬 **影視字幕設定**")
-            
+
             subtitle_main_language = st.selectbox(
                 "影片主要語言",
                 ["🇹🇼 中文", "🇺🇸 英文", "🇯🇵 日文", "🇰🇷 韓文", "🌐 自動判斷"],
                 index=0,
-                help="選擇影片主要語言，協助 AI 套用較適合該語言的字幕斷句、空格與標點規則。"
+                help="依影片主要語言套用對應的字幕標點與斷句規則。",
             )
-            
+
             srt_start_offset = st.slider(
                 "起始點提早 (秒)",
                 min_value=0.0,
                 max_value=0.5,
-                value=0.0,
+                value=0.1,
                 step=0.1,
-                help="將每句字幕的開始時間向前延伸，0代表不提早。"
+                help="將每句字幕的開始時間向前延伸，0代表不提早。",
             )
             srt_end_offset = st.slider(
                 "結束點延長 (秒)",
                 min_value=0.0,
                 max_value=0.5,
-                value=0.2,
+                value=0.1,
                 step=0.1,
-                help="將每句字幕的結束時間向後延伸，0代表不延長。"
+                help="將每句字幕的結束時間向後延伸，0代表不延長。",
             )
             srt_gap_threshold = st.slider(
                 "自動黏貼間隔 (秒)",
                 min_value=0.0,
                 max_value=1.0,
-                value=0.5,
+                value=0.2,
                 step=0.1,
-                help="若前後兩句間隔小於此秒數，將自動延長前句以無縫接軌，解決畫面閃爍。"
+                help="若前後兩句間隔小於此秒數，將自動延長前句以無縫接軌，解決畫面閃爍。",
             )
-            subtitle_max_chars = st.slider(
-                "每行最多字數",
-                min_value=6,
-                max_value=24,
-                value=14,
+
+            auto_split_enabled = st.checkbox(
+                "自動斷句",
+                value=True,
+                help="當單句字幕過長時，自動在較自然的位置斷句。",
+            )
+            auto_split_trigger_chars = st.slider(
+                "長句自動斷句門檻 (字數)",
+                min_value=12,
+                max_value=30,
+                value=18,
                 step=1,
-                help="字幕智慧斷句的硬上限。AI 會優先依語意、詞組與停頓斷句；只有無法自然切分時才接近此上限。"
+                disabled=not auto_split_enabled,
+                help="句子超過這個字數時，才會嘗試自動斷句。",
+            )
+            auto_split_min_chars = st.slider(
+                "斷句後每段最少字數",
+                min_value=1,
+                max_value=10,
+                value=6,
+                step=1,
+                disabled=not auto_split_enabled,
+                help="斷句後每一段至少保留這個字數，避免出現過短的字幕。",
             )
 
     elif task_mode == "會議記錄與摘要":
@@ -162,18 +184,44 @@ with st.sidebar:
 # -----------------------------
 FLASH_LITE_MODEL = "gemini-3.5-flash-lite"
 TRANSCRIBE_MODEL = "gemini-3.5-transcribe"
-CHUNK_MS = 25 * 60 * 1000       # 25 分鐘一段；word-level timestamps 官方上限為 30 分鐘
+CHUNK_MS = 10 * 60 * 1000       # 15 分鐘一段；word-level timestamps 官方上限為 30 分鐘
 CHUNK_OVERLAP_MS = 1000         # 前後重疊 1 秒，降低切在字中間的風險
-MAX_SUBTITLE_CHARS = 14         # 預設單行最多字元；實際值由側欄控制
-MIN_SUBTITLE_DURATION = 0.80
-MAX_SUBTITLE_DURATION = 4.00
-BREAK_GAP_SEC = 0.35
 
 # OpenCC：將 Transcribe 的簡體中文轉成臺灣常用繁體，且不碰時間戳
 try:
     _opencc_tw = OpenCC("s2twp")
 except Exception:
     _opencc_tw = None
+
+try:
+    _opencc_t2s = OpenCC("t2s")
+except Exception:
+    _opencc_t2s = None
+
+_JIEBA_TW_EXTRA_WORDS = (
+    "螢幕", "電腦", "筆電", "軟體", "硬體", "滑鼠", "鍵盤", "顯卡", "顯示卡",
+    "記憶體", "硬碟", "處理器", "主機板", "手機", "耳機", "麥克風", "攝影機",
+    "解析度", "更新率", "對比度", "續航力", "充電器", "網路", "無線", "藍牙",
+    "檔案", "資料夾", "系統", "介面", "按鈕", "設定", "功能", "體驗", "表現",
+    "設計", "質感", "價格", "預算", "性價比", "台灣", "臺灣", "台北", "新北",
+    "桃園", "台中", "台南", "高雄", "捷運", "的話", "的時候", "這樣子", "怎麼樣",
+    "其實", "基本上", "老實說", "簡單來說", "換句話說", "也就是說", "比方說",
+    "特別是", "尤其是", "不得不", "看起來", "聽起來", "用起來", "說真的",
+    "開箱", "實測", "評測", "推薦", "比較", "非常", "完全", "一樣", "不同",
+    "問題", "地方", "東西", "時間", "時候", "應該", "已經", "一直", "覺得",
+    "知道", "看到", "發現", "使用", "開始", "進行", "需要", "希望",
+)
+
+
+@st.cache_resource
+def _init_jieba_tokenizer():
+    """快取初始化 jieba 分詞器並補充台灣常用詞，避免每次重跑重複載入。"""
+    if jieba is None:
+        return None
+    for word in _JIEBA_TW_EXTRA_WORDS:
+        jieba.add_word(word, freq=50000)
+    jieba.initialize()
+    return jieba
 
 
 def guess_mime_and_format(uploaded_name: str, is_live: bool = False):
@@ -196,8 +244,9 @@ def guess_mime_and_format(uploaded_name: str, is_live: bool = False):
 
 
 def split_audio_bytes(audio_bytes: bytes, source_format: str):
-    """將音訊切成約 25 分鐘 WAV，回傳 [(bytes, offset_sec), ...]。"""
+    """將音訊轉為 16kHz 單聲道並依 CHUNK_MS 切片為 WAV，回傳 [(bytes, offset_sec), ...]。"""
     audio = AudioSegment.from_file(io.BytesIO(audio_bytes), format=source_format)
+    audio = audio.set_channels(1).set_frame_rate(16000)
     total_ms = len(audio)
     if total_ms <= CHUNK_MS:
         buf = io.BytesIO()
@@ -254,11 +303,35 @@ def extract_word_annotations(interaction):
     return words
 
 
+def serialize_transcribe_interaction(interaction):
+    """將 Gemini Interactions API 回應轉成可下載的 JSON 資料。"""
+    if isinstance(interaction, dict):
+        return interaction
+
+    # google-genai SDK 的模型物件通常支援 Pydantic model_dump。
+    if hasattr(interaction, "model_dump"):
+        try:
+            return interaction.model_dump(mode="json", exclude_none=True)
+        except TypeError:
+            return interaction.model_dump()
+
+    if hasattr(interaction, "model_dump_json"):
+        return json.loads(interaction.model_dump_json(exclude_none=True))
+
+    if hasattr(interaction, "to_json_dict"):
+        return interaction.to_json_dict()
+
+    raise TypeError("目前的 Google GenAI SDK 回應物件不支援已知的 JSON 序列化方式。")
+
+
 def normalize_word_for_dedupe(text):
     return re.sub(r"\s+", "", str(text)).strip().lower()
 
 
-def transcribe_one_chunk(client, chunk_bytes, offset_sec, progress_text=None):
+def transcribe_one_chunk(
+    client, chunk_bytes, offset_sec, progress_text=None,
+    raw_transcribe_chunks=None, chunk_index=None,
+):
     """使用 Gemini 3.5 Transcribe + word-level timestamps。"""
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
         f.write(chunk_bytes)
@@ -297,6 +370,23 @@ def transcribe_one_chunk(client, chunk_bytes, offset_sec, progress_text=None):
                 }
             },
         )
+
+        # 可選擇保留每個 chunk 的完整 API 回應；序列化失敗不影響字幕生成。
+        if raw_transcribe_chunks is not None:
+            try:
+                raw_payload = serialize_transcribe_interaction(interaction)
+                raw_transcribe_chunks.append({
+                    "chunk_index": chunk_index,
+                    "chunk_offset_sec": float(offset_sec),
+                    "interaction": raw_payload,
+                })
+            except Exception as serialize_error:
+                raw_transcribe_chunks.append({
+                    "chunk_index": chunk_index,
+                    "chunk_offset_sec": float(offset_sec),
+                    "serialization_error": str(serialize_error),
+                })
+
         words = extract_word_annotations(interaction)
         if not words:
             # API/SDK 變動時，至少保留完整 transcript，避免整段資料遺失。
@@ -326,8 +416,11 @@ def transcribe_one_chunk(client, chunk_bytes, offset_sec, progress_text=None):
             pass
 
 
-def transcribe_with_timestamps(client, audio_bytes, source_format, progress_bar=None, status_box=None):
-    """自動切片；word timestamps 啟用時每段控制在 10 分鐘，避免 30 分鐘上限。"""
+def transcribe_with_timestamps(
+    client, audio_bytes, source_format, progress_bar=None, status_box=None,
+    raw_transcribe_chunks=None,
+):
+    """自動切片；依 CHUNK_MS 分段辨識並去除重疊詞彙。"""
     chunks = split_audio_bytes(audio_bytes, source_format)
     all_words = []
     fallback_used = False
@@ -340,7 +433,11 @@ def transcribe_with_timestamps(client, audio_bytes, source_format, progress_bar=
         for attempt in range(3):
             try:
                 words, used_fallback = transcribe_one_chunk(
-                    client, chunk_bytes, offset_sec
+                    client,
+                    chunk_bytes,
+                    offset_sec,
+                    raw_transcribe_chunks=raw_transcribe_chunks,
+                    chunk_index=i,
                 )
                 fallback_used = fallback_used or used_fallback
                 all_words.extend(words)
@@ -371,15 +468,68 @@ def transcribe_with_timestamps(client, audio_bytes, source_format, progress_bar=
     return deduped, len(chunks), fallback_used
 
 
-def clean_subtitle_token(text):
-    """字幕模式的保守清理。
+def _subtitle_language_for_token(main_language, text):
+    """自動判斷模式下，依目前 token 的文字特徵選擇標點規則。"""
+    language = str(main_language or "")
+    if "中文" in language:
+        return "zh"
+    if "日文" in language:
+        return "ja"
+    if "英文" in language:
+        return "en"
+    if "韓文" in language:
+        return "ko"
 
-    中文維持舊版習慣：不把標點當成字幕內容；
-    英文／韓文／日文則保留原始標點與必要空白，避免外語字幕變成一整串。
-    最終仍由字幕校稿器做語言自然化。
-    """
-    text = str(text).strip()
-    return re.sub(r"\s+", " ", text).strip()
+    sample = str(text or "")
+    if _has_japanese_kana(sample):
+        return "ja"
+    if _has_korean(sample):
+        return "ko"
+    if _has_cjk_han(sample):
+        return "zh"
+    if _has_latin(sample):
+        return "en"
+    return "zh"
+
+
+def _subtitle_boundary_marks(main_language, text):
+    """回傳該語言用來切分字幕的標點；中文刻意不把頓號「、」當斷點。"""
+    language = _subtitle_language_for_token(main_language, text)
+    if language == "zh":
+        return "，。？?"
+    if language == "ja":
+        return "、。，？?"
+    if language == "en":
+        return ",.?"
+    if language == "ko":
+        return ",.，。？?"
+    return "，。？?"
+
+
+def normalize_subtitle_punctuation(text, main_language="🇹🇼 中文"):
+    """移除字幕斷句使用的標點；不改動其他文字與時間。"""
+    result = str(text or "")
+    language = _subtitle_language_for_token(main_language, result)
+
+    if language == "zh":
+        # 中文頓號不直接刪除，改以單一半形空格保留詞組分隔。
+        result = result.replace("、", " ")
+        marks = "，。？?"
+    elif language == "ja":
+        marks = "、。，？?"
+    elif language == "en":
+        marks = ",.?"
+    elif language == "ko":
+        marks = ",.，。？?"
+    else:
+        marks = ""
+
+    return re.sub(r" +", " ", result.translate(str.maketrans("", "", marks))).strip()
+
+
+def clean_subtitle_token(text):
+    """清理 token 空白，不在此處進行斷句或文字改寫。"""
+    return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
 def _has_cjk_han(text):
@@ -409,23 +559,13 @@ def join_subtitle_tokens(tokens):
             out = t
             continue
 
-        prev = out[-1:]
-        first = t[:1]
-
-        # 英文／數字 token 之間需要空格；但中英相鄰不強插。
         if re.search(r"[A-Za-z0-9]$", out) and re.match(r"^[A-Za-z0-9]", t):
             out += " " + t
-        # 韓文 token 通常以詞為單位回傳；兩個韓文詞之間保留空格。
         elif _has_korean(out) and _has_korean(t) and not out.endswith(" "):
             out += " " + t
         else:
             out += t
     return out
-
-
-def _subtitle_text_len(text):
-    """字幕字數：中文、英數都計 1；空白不計。"""
-    return len(re.sub(r"\s+", "", str(text)))
 
 
 def traditionalize_text(text):
@@ -440,258 +580,541 @@ def traditionalize_text(text):
         return text
 
 
-def normalize_subtitle_punctuation(text, main_language="🇹🇼 中文"):
-    """依影片主要語言做最後的字幕標點整理；不改變文字內容本身。"""
-    result = str(text or "")
-    language = str(main_language or "")
-
-    if "中文" in language:
-        # 中文字幕維持目前簡潔風格：不主動保留中文逗號、句號、頓號。
-        result = result.replace("，", "").replace("。", "").replace("、", "")
-    elif "日文" in language:
-        # 日文影視字幕通常以換行表達停頓，保留自然語氣符號。
-        result = result.replace("、", "").replace("。", "")
-    elif "自動判斷" in language:
-        # 自動模式只在明顯有日文假名時套用日文規則，否則以中文簡潔規則為主。
-        if _has_japanese_kana(result):
-            result = result.replace("、", "").replace("。", "")
-        elif _has_cjk_han(result):
-            result = result.replace("，", "").replace("。", "").replace("、", "")
-
-    return result
-
-
-def build_candidate_groups(words, max_chars):
-    """保留給舊流程使用；目前字幕斷句改由每個音訊 chunk 一次交給 Gemini 判斷。"""
-    return [{"words": words, "start_sec": words[0]["start_sec"], "end_sec": words[-1]["end_sec"]}] if words else []
-
-
-def ask_gemini_for_breaks(client, words, max_chars, model, main_language="中文"):
-    """只讓 Gemini 決定「在哪個 token 後斷句」，不允許它改文字或時間。
-
-    影視字幕以「一般影片」而非短影音為目標：在不超過使用者上限的前提下，
-    優先保留完整語意與較長句群，避免因為短暫停頓或單一子句就頻繁換行。
-    """
-    if len(words) <= 1:
-        return []
-
-    numbered = []
-    prev_end = None
-    for i, w in enumerate(words):
-        token = clean_subtitle_token(w["text"])
-        if not token:
-            continue
-        # 提供模型「這個 token 前的停頓」作為輔助，但不讓短停頓直接等於斷句。
-        gap = 0.0 if prev_end is None else max(0.0, w["start_sec"] - prev_end)
-        numbered.append(f"[{i}] {token} <gap_before={gap:.2f}s>")
-        prev_end = w["end_sec"]
-    if not numbered:
-        return []
-
-    # 一般影片字幕希望「少而完整」，而不是短影音式一小句一行。
-    # max_chars 是硬上限；preferred_min 用來告訴模型通常應盡量把句子延伸到合理長度。
-    preferred_min = max(6, int(round(max_chars * 0.68)))
-    preferred_soft = max(preferred_min + 1, int(round(max_chars * 0.90)))
-
-    prompt = (
-        "你是專業的臺灣影視字幕斷句器，目標是『一般 YouTube／電視／新聞影片字幕』，不是短影音字幕。\n"
-        "以下文字已由語音辨識模型取得精確的逐字時間戳；你的任務只有決定『在哪個 token 後換成下一行字幕』。\n\n"
-        f"硬性上限：每行最多 {max_chars} 個字元（不計空白）。\n"
-        f"建議長度：一般情況盡量落在約 {preferred_min}～{max_chars} 字；若語意完整且接近 {preferred_soft}～{max_chars} 字，優先維持同一行。\n"
-        "核心原則：寧可保留較完整、較長的一句，也不要把字幕切成短影音式的碎片。\n"
-        f"影片主要語言：{main_language}。請依該語言的自然句法、詞組與字幕閱讀習慣斷句；若出現其他語言，保留其自然詞組，不要套用中文斷句規則。\n\n"
-        "請嚴格遵守：\n"
-        "1. 絕對不要修改、翻譯、增加或刪除任何文字。\n"
-        "2. 只能在兩個 token 之間斷句，回傳 break_after 的 token index。\n"
-        "3. 以『完整語意單位』為最高優先：主語、動詞、受詞、時間／地點、修飾語能自然連在一起時，盡量不要拆開。\n"
-        "4. 不要因為短暫停頓就換行。小於約 0.8 秒的停頓通常不足以單獨構成字幕斷點；除非同時有明顯的語意完成。\n"
-        "5. 優先在完整句子、完整子句或明顯語意轉折處斷句；不要把一個完整子句拆成兩個很短的片段。\n"
-        "6. 連接詞（例如『但、而且、所以、因此、如果、因為、原來、還指出、也、並、以及』）附近不要機械式換行；若前後語意仍屬同一單位，盡量連在一起。\n"
-        "7. 常見詞組、人名、地名、品牌名、機構名、職稱、英文單字、數字、固定搭配絕對不要拆開。\n"
-        "8. 只有在接近硬性上限、或繼續往後會造成明顯超長／語意過度擁擠時，才應該換行。\n"
-        "9. 如果目前只有 5～8 個字，但後面仍能自然接成同一個完整語意單位，請不要急著斷句。\n"
-        "10. 不要為了讓每行長度看起來平均而換行；自然語意比平均字數重要。\n"
-        "11. 最後一行可以比建議長度短，因為它可能只是段落的收尾；但中間字幕行不要無故過短。\n"
-        "12. 停頓時間只作輔助：較長停頓（例如約 0.8 秒以上）可以提高斷句優先度，但仍必須確認語意完整。\n"
-        "13. 除非超過硬性上限，避免產生只有一個短子句或三、四個詞的字幕行。\n"
-        "14. 只輸出 JSON：{\"break_after\":[整數索引...]}，索引必須遞增。\n\n"
-        "理想方向示例：\n"
-        "不要：『在韓國出道後』→『人氣暴漲』\n"
-        "較自然：『在韓國出道後人氣暴漲』\n\n"
-        "不要：『日前還風光』→『奪下金曲獎』→『最佳演唱組合』→『的寶座』\n"
-        "較自然：『日前還風光奪下金曲獎』→『最佳演唱組合的寶座』\n\n"
-        "不要：『坦承自己』→『沒有查證』→『就用看到的貼文』\n"
-        "較自然：『坦承自己沒有查證』→『就用看到的貼文與留言發文』\n\n"
-        "Token（<gap_before> 是該 token 前面的停頓秒數，只供參考）：\n"
-        + "\n".join(numbered)
-    )
-
-    schema = {
-        "type": "object",
-        "properties": {
-            "break_after": {"type": "array", "items": {"type": "integer"}}
-        },
-        "required": ["break_after"]
-    }
-    try:
-        response = client.models.generate_content(
-            model=FLASH_LITE_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=schema,
-            ),
-        )
-        data = json.loads(response.text or "{}")
-        breaks = data.get("break_after", []) if isinstance(data, dict) else []
-        valid = sorted({int(x) for x in breaks if isinstance(x, int) or str(x).lstrip("-").isdigit()})
-        return [i for i in valid if 0 <= i < len(words) - 1]
-    except Exception:
-        return []
-
-def build_segments_from_breaks(words, breaks):
-    """依 Gemini 回傳的 token 斷點建立字幕，時間完全取 word timestamp。"""
-    break_set = set(breaks)
-    segments = []
-    current = []
-    for idx, word in enumerate(words):
-        if not clean_subtitle_token(word["text"]):
-            continue
-        current.append(word)
-        if idx in break_set:
-            text = join_subtitle_tokens([w["text"] for w in current])
-            if text:
-                segments.append({"start_sec": current[0]["start_sec"], "end_sec": current[-1]["end_sec"], "text": text})
-            current = []
-    if current:
-        text = join_subtitle_tokens([w["text"] for w in current])
-        if text:
-            segments.append({"start_sec": current[0]["start_sec"], "end_sec": current[-1]["end_sec"], "text": text})
-    return segments
-
-
-def _fallback_breaks(words, max_chars):
-    """Gemini 失敗時的保底斷句：優先停頓，再考慮字數，避免硬切詞。"""
-    breaks = []
-    current_start = 0
-    current_text = ""
-    last_good = None
-    for i, word in enumerate(words):
-        token = clean_subtitle_token(word["text"])
-        if not token:
-            continue
-        candidate = join_subtitle_tokens([w["text"] for w in words[current_start:i + 1]])
-        gap = 0.0
-        if i > current_start:
-            gap = max(0.0, word["start_sec"] - words[i - 1]["end_sec"])
-        if gap >= BREAK_GAP_SEC and _subtitle_text_len(current_text) >= max(4, max_chars // 2):
-            breaks.append(i - 1)
-            current_start = i
-            current_text = token
-            last_good = None
-            continue
-        current_text = candidate
-        if _subtitle_text_len(current_text) <= max_chars:
-            last_good = i
-        elif last_good is not None:
-            breaks.append(last_good)
-            current_start = last_good + 1
-            current_text = join_subtitle_tokens([w["text"] for w in words[current_start:i + 1]])
-            last_good = i if _subtitle_text_len(current_text) <= max_chars else None
-    return breaks
-
-
-def merge_short_subtitle_segments(segments, max_chars):
-    """後處理：把明顯過短、且能安全與相鄰字幕合併的碎片收回。
-
-    這是針對一般影片的保底，不會為了湊字數強行合併；只有短行、合併後不超過上限、
-    且兩句之間沒有明顯停頓時才合併。時間軸仍直接使用原字幕的首尾 word timestamp。
-    """
-    if len(segments) < 2:
-        return segments
-
-    result = [dict(segments[0])]
-    # 4 字以下視為特別容易造成「短影音碎片感」的短行。
-    very_short = 4
-
-    i = 1
-    while i < len(segments):
-        cur = dict(segments[i])
-        prev = result[-1]
-        prev_len = _subtitle_text_len(prev["text"])
-        cur_len = _subtitle_text_len(cur["text"])
-        gap = max(0.0, cur["start_sec"] - prev["end_sec"])
-        combined_len = _subtitle_text_len(prev["text"] + cur["text"])
-
-        # 優先把極短行併回前句；短暫停頓不足以阻止合併。
-        if (
-            cur_len <= very_short
-            and combined_len <= max_chars
-            and gap < 0.65
-            and prev_len > 0
-        ):
-            prev["text"] = join_subtitle_tokens([prev["text"], cur["text"]])
-            prev["end_sec"] = cur["end_sec"]
-            i += 1
-            continue
-
-        # 如果上一行極短，也嘗試和目前這行合併；這可處理「公司」→「將採取法律行動」這類碎片。
-        if (
-            prev_len <= very_short
-            and combined_len <= max_chars
-            and gap < 0.65
-        ):
-            prev["text"] = join_subtitle_tokens([prev["text"], cur["text"]])
-            prev["end_sec"] = cur["end_sec"]
-            i += 1
-            continue
-
-        result.append(cur)
-        i += 1
-
-    return result
-
-def build_subtitle_segments(words, client=None, max_chars=14, model="gemini-3.5-flash-lite", main_language="中文"):
-    """以 word timestamps 為唯一時間來源；Gemini 一次判斷整個 chunk 的自然斷點。"""
-    if not words:
-        return []
-
-    breaks = ask_gemini_for_breaks(client, words, max_chars, model, main_language) if client is not None else []
-    if not breaks:
-        breaks = _fallback_breaks(words, max_chars)
-
-    segments = build_segments_from_breaks(words, breaks)
-    # Gemini 斷得過碎時，用非常保守的規則收回極短字幕行；不改變 word timestamp。
-    segments = merge_short_subtitle_segments(segments, max_chars)
+def _apply_subtitle_time_adjustments(
+    segments, start_offset=0.0, end_offset=0.2, gap_threshold=0.5
+):
+    """依序套用：起始點提早與前句避重疊 → 結束點延長 → 自動黏貼。"""
     if not segments:
-        text = join_subtitle_tokens([w["text"] for w in words])
-        segments = [{"start_sec": words[0]["start_sec"], "end_sec": words[-1]["end_sec"], "text": text}]
+        return []
 
-    # 檢查 Gemini 是否留下過長字幕。不要在詞中硬切；若超長，保留完整詞組，避免生硬斷行。
-    for seg in segments:
-        if _subtitle_text_len(seg["text"]) > max_chars:
-            seg["over_limit"] = True
-
-    # 套用 UI 的時間微調；再做不重疊處理。
     processed = []
     for seg in segments:
-        s = max(0.0, seg["start_sec"] - srt_start_offset)
-        e = max(s + 0.05, seg["end_sec"] + srt_end_offset)
+        start = max(0.0, float(seg["start_sec"]) - float(start_offset))
+        end = float(seg["end_sec"])
+        if end < start:
+            end = start
         processed.append({
-            "start_sec": s,
-            "end_sec": e,
-            "text": traditionalize_text(seg["text"]),
-            "over_limit": seg.get("over_limit", False),
+            "start_sec": start,
+            "end_sec": end,
+            "text": seg["text"],
         })
 
+    # 第一步：起始點提早後，若新句與前句重疊，縮短前句結束點。
+    for i in range(1, len(processed)):
+        previous = processed[i - 1]
+        current = processed[i]
+        if previous["end_sec"] > current["start_sec"]:
+            previous["end_sec"] = current["start_sec"]
+
+    # 第二步：只有尚未接觸下一句的字幕才延長；絕不延伸進下一句。
+    for i, seg in enumerate(processed):
+        if i == len(processed) - 1:
+            seg["end_sec"] += float(end_offset)
+            continue
+
+        next_start = processed[i + 1]["start_sec"]
+        if seg["end_sec"] < next_start:
+            seg["end_sec"] = min(seg["end_sec"] + float(end_offset), next_start)
+
+    # 第三步：只把低於門檻的剩餘間隔黏起來。
     for i in range(len(processed) - 1):
         gap = processed[i + 1]["start_sec"] - processed[i]["end_sec"]
-        if 0 <= gap < srt_gap_threshold:
-            processed[i]["end_sec"] = processed[i + 1]["start_sec"]
-        if processed[i]["end_sec"] > processed[i + 1]["start_sec"]:
+        if 0 <= gap < float(gap_threshold):
             processed[i]["end_sec"] = processed[i + 1]["start_sec"]
 
     return processed
+
+
+def _long_sentence_language(main_language, text):
+    """只允許中、日、韓文進入長句批次斷句。"""
+    language = _subtitle_language_for_token(main_language, text)
+    return language if language in ("zh", "ja", "ko") else None
+
+
+def _non_space_char_count(text):
+    return len(re.sub(r"\s+", "", str(text or "")))
+
+
+@st.dialog("📝 長句批次斷句", width="large")
+def _render_batch_split_dialog(main_language):
+    """以人工插入換行處理長字幕；只允許換行，不能更改原始字串。"""
+    if not st.session_state.get("batch_split_started", False):
+
+        threshold = st.slider("長句門檻（不含空白字元）", 5, 35, 20, 1, key="batch_split_threshold")
+
+        if st.button("開始批次斷句", type="primary", use_container_width=True):
+            source_text = st.session_state.get("editable_text", "")
+            lines = source_text.splitlines()
+            target_indices = [
+                i for i, line in enumerate(lines)
+                if _long_sentence_language(main_language, line)
+                and _non_space_char_count(line) >= threshold
+            ]
+            st.session_state["batch_split_working_lines"] = lines
+            st.session_state["batch_split_targets"] = target_indices
+            st.session_state["batch_split_position"] = 0
+            st.session_state["batch_split_started"] = True
+            st.session_state["batch_split_threshold_used"] = threshold
+            st.rerun()
+        if st.button("取消", use_container_width=True):
+            st.session_state["batch_split_started"] = False
+            st.rerun()
+        return
+
+    lines = st.session_state.get("batch_split_working_lines", [])
+    targets = st.session_state.get("batch_split_targets", [])
+    position = st.session_state.get("batch_split_position", 0)
+    if position >= len(targets):
+        st.success(f"所有符合條件的長句已處理完成（共 {len(targets)} 句）。")
+        st.caption("按完成後才會將斷句結果套用到原本的處理結果；取消則不會改動原文。")
+        col_finish, col_cancel = st.columns(2)
+        with col_finish:
+            if st.button("完成並套用", type="primary", use_container_width=True):
+                final_text = "\n".join(lines)
+                st.session_state["editable_text"] = final_text
+                st.session_state["editable_text_widget"] = final_text
+                st.session_state["batch_split_started"] = False
+                st.session_state["batch_split_working_lines"] = []
+                st.session_state["batch_split_targets"] = []
+                st.session_state["batch_split_position"] = 0
+                st.rerun()
+        with col_cancel:
+            if st.button("取消並放棄", use_container_width=True):
+                st.session_state["batch_split_started"] = False
+                st.session_state["batch_split_working_lines"] = []
+                st.session_state["batch_split_targets"] = []
+                st.session_state["batch_split_position"] = 0
+                st.rerun()
+        return
+
+    line_index = targets[position]
+    original_line = lines[line_index]
+    st.progress((position + 1) / max(len(targets), 1))
+    st.markdown(f"**第 {position + 1} / {len(targets)} 句**　｜　門檻：{st.session_state.get('batch_split_threshold_used', 20)} 字")
+    st.warning("本功能僅供斷句使用，請勿刪除、修改或新增文字。")
+    st.text_area("在想斷句的地方按 Enter 換行", value=original_line, key=f"batch_split_editor_{position}", height=160)
+
+    edited = st.session_state.get(f"batch_split_editor_{position}", original_line)
+    normalized = edited.replace("\r", "").replace("\n", "")
+    original_normalized = original_line.replace("\r", "").replace("\n", "")
+    valid = normalized == original_normalized and all(
+        part != "" for part in edited.replace("\r", "").split("\n")
+    )
+    if not valid:
+        st.error("內容與原句不同或包含空白段落。請只插入換行，並完整保留所有原文字。")
+
+    def move_to(next_position):
+        st.session_state["batch_split_position"] = max(0, min(next_position, len(targets)))
+
+    c_prev, c_apply, c_skip, c_cancel = st.columns(4)
+    with c_prev:
+        if st.button("上一句", disabled=position == 0, use_container_width=True):
+            move_to(position - 1)
+            st.rerun()
+    with c_apply:
+        if st.button("套用並跳至下一句", disabled=not valid, type="primary", use_container_width=True):
+            lines[line_index] = edited
+            st.session_state["batch_split_working_lines"] = lines
+            move_to(position + 1)
+            st.rerun()
+    with c_skip:
+        if st.button("跳過（不斷句）", use_container_width=True):
+            move_to(position + 1)
+            st.rerun()
+    with c_cancel:
+        if st.button("取消並退出", use_container_width=True):
+            st.session_state["batch_split_started"] = False
+            st.session_state["batch_split_working_lines"] = []
+            st.session_state["batch_split_targets"] = []
+            st.session_state["batch_split_position"] = 0
+            st.rerun()
+
+
+_ZH_BREAK_BEFORE_STRONG = (
+    "但是", "可是", "不過", "然而", "所以", "因此", "而且", "並且",
+    "然後", "接著", "另外", "同時", "否則", "不然", "除非", "只要",
+    "如果", "假如", "雖然", "儘管", "因為", "由於", "或者是", "還是說",
+)
+_ZH_BREAK_BEFORE_MEDIUM = (
+    "其實", "基本上", "老實說", "簡單來說", "換句話說", "也就是說",
+    "比方說", "例如", "像是", "特別是", "尤其是", "甚至", "反而",
+    "結果", "最後", "首先", "再來", "總之", "就是", "代表", "意思是",
+)
+_ZH_BREAK_BEFORE_WEAK = (
+    "我們", "大家", "你們", "他們", "它們", "這個", "那個",
+    "這裡", "那裡", "現在", "目前", "今天", "這時候", "接下來",
+)
+_ZH_BREAK_AFTER_STRONG = (
+    "的話", "的時候", "之後", "之前", "以後", "以前", "以來",
+    "來說", "而言", "方面", "為止", "起見", "為例",
+)
+_ZH_NO_BREAK_BEFORE = (
+    "的話", "的時候", "之後", "之前", "以後", "以前", "以來", "來說", "而言",
+    "的", "得", "地", "了", "著", "過", "嗎", "呢", "吧", "啊", "嘛",
+    "喔", "哦", "們", "個", "種", "次", "年", "月", "日", "元", "塊",
+    "秒", "分", "點", "倍", "成",
+)
+_ZH_NO_BREAK_AFTER = (
+    "的", "得", "地", "在", "把", "被", "將", "給", "跟", "和", "與",
+    "或", "及", "對", "於", "從", "向", "往", "為", "以", "由", "讓",
+    "使", "叫", "請", "最", "很", "超", "太", "更", "非常", "特別",
+    "比較", "這", "那", "每", "各", "某", "第", "帶", "幫", "教", "陪",
+)
+_ZH_NO_BREAK_AFTER_WEAK = (
+    "了", "著", "過", "是", "有", "會", "能", "要", "想", "去", "來",
+)
+# 若 Transcribe 回傳為逐字 token（非詞組）且未安裝 jieba，避免將常見雙字詞硬生生拆開。
+_ZH_COMMON_COMPOUND_PAIRS = {
+    "覺得", "因為", "所以", "可以", "沒有", "什麼", "時候", "如果", "雖然",
+    "但是", "可是", "不過", "自己", "問題", "地方", "東西", "開始", "使用",
+    "畫面", "聲音", "螢幕", "產品", "功能", "設計", "價格", "其實", "非常",
+    "應該", "已經", "一直", "完全", "一樣", "不同", "出來", "起來", "下去",
+    "進來", "我們", "你們", "他們", "大家", "這個", "那個", "這樣", "那樣",
+    "怎麼", "一定", "進行", "需要", "希望", "知道", "看到", "發現", "系統",
+    "軟體", "硬體", "手機", "電腦", "時間", "方式", "部分", "情況", "結果",
+    "機會", "經驗", "內容", "工作", "生活", "世界", "台灣", "臺灣", "基本",
+    "比較", "特別", "簡單", "容易", "清楚", "主要", "重要", "方便", "表現",
+}
+_EN_BREAK_BEFORE = (
+    "but ", "and ", "so ", "because ", "however ", "although ", "though ",
+    "while ", "since ", "unless ", "until ", "when ", "where ", "which ",
+    "who ", "that ", "then ", "if ",
+)
+_EN_NO_BREAK_AFTER = (
+    "a", "an", "the", "to", "of", "in", "on", "at", "for", "with", "from",
+    "by", "is", "are", "was", "were", "be", "my", "your", "his", "her",
+    "their", "our", "this", "that",
+)
+_JA_BREAK_AFTER = (
+    "が", "けど", "けれど", "けれども", "ので", "から", "たら",
+    "なら", "ても", "でも", "のに", "て", "で", "し", "は", "も",
+)
+_JA_NO_BREAK_BEFORE = (
+    "は", "が", "を", "に", "で", "へ", "と", "も", "の", "から",
+    "まで", "より", "って", "だ", "です", "ます", "た", "て", "ない",
+)
+_JA_NO_BREAK_AFTER = ("の", "この", "その", "あの", "どの")
+_KO_BREAK_BEFORE = ("그런데", "하지만", "그리고", "그래서", "그러면", "왜냐하면")
+_KO_NO_BREAK_AFTER = ("이", "그", "저", "새", "한", "두", "세", "네")
+
+
+def _get_jieba_internal_positions(token_texts):
+    """使用 jieba 取得不可拆分的詞內部字元位置，並對位回 token 切分點。"""
+    jb = _init_jieba_tokenizer()
+    if jb is None or not token_texts:
+        return None, {}
+
+    joined = ""
+    boundary_char_pos = {}
+    for idx, raw_text in enumerate(token_texts):
+        t = clean_subtitle_token(raw_text)
+        if not t:
+            if idx > 0:
+                boundary_char_pos[idx] = len(joined)
+            continue
+        if idx > 0:
+            boundary_char_pos[idx] = len(joined)
+        if not joined:
+            joined = t
+        elif re.search(r"[A-Za-z0-9]$", joined) and re.match(r"^[A-Za-z0-9]", t):
+            joined += " " + t
+        elif _has_korean(joined) and _has_korean(t) and not joined.endswith(" "):
+            joined += " " + t
+        else:
+            joined += t
+
+    internal_positions = set()
+
+    def collect_spans(text_sample):
+        for word, start, end in jb.tokenize(text_sample, mode="default"):
+            span_len = end - start
+            if 2 <= span_len <= 4 and _has_cjk_han(word):
+                for pos in range(start + 1, end):
+                    internal_positions.add(pos)
+
+    collect_spans(joined)
+
+    # 搭配 t2s（一對一字元繁轉簡）捕捉 jieba 預設詞庫中的更多詞彙
+    if _opencc_t2s is not None:
+        try:
+            simplified = _opencc_t2s.convert(joined)
+            if len(simplified) == len(joined):
+                collect_spans(simplified)
+        except Exception:
+            pass
+
+    return internal_positions, boundary_char_pos
+
+
+def _find_best_rule_split_index(word_items, main_language="🇹🇼 中文", min_part_chars=6):
+    """依語法詞界、jieba 分詞保護、長度平衡與微停頓評分，找出最適合切分的 word_items 索引。"""
+    n = len(word_items)
+    if n < 2:
+        return None
+
+    token_texts = [traditionalize_text(str(item.get("text", "") or "")) for item in word_items]
+    full_text = join_subtitle_tokens(token_texts)
+    lang = _subtitle_language_for_token(main_language, full_text)
+
+    eff_min_chars = max(min_part_chars * 2, 12) if lang == "en" else min_part_chars
+    token_char_lens = [_non_space_char_count(t) for t in token_texts]
+    non_empty_lens = [c for c in token_char_lens if c > 0]
+    avg_token_len = sum(non_empty_lens) / max(1, len(non_empty_lens))
+
+    internal_positions = None
+    boundary_char_pos = {}
+    if lang == "zh":
+        internal_positions, boundary_char_pos = _get_jieba_internal_positions(token_texts)
+
+    prefix_chars = [0]
+    for c in token_char_lens:
+        prefix_chars.append(prefix_chars[-1] + c)
+    total_chars = prefix_chars[-1]
+
+    if total_chars < eff_min_chars * 2:
+        return None
+
+    best_idx = None
+    best_score = -1e9
+    min_accept_score = 30.0
+
+    for idx in range(1, n):
+        left_chars = prefix_chars[idx]
+        right_chars = total_chars - left_chars
+        if left_chars < eff_min_chars or right_chars < eff_min_chars:
+            continue
+
+        left_raw = token_texts[idx - 1].strip()
+        right_raw = token_texts[idx].strip()
+        if not left_raw or not right_raw:
+            continue
+
+        # 避免切在成對引號、括號、英文縮寫撇號或單位符號中間
+        if right_raw.startswith(("'", "’", "-", "」", "』", "）", ")", "”", "%", "％")):
+            continue
+        if left_raw.endswith(("「", "『", "（", "(", "“", "-", "$", "NT$")):
+            continue
+
+        ends_with_dunhao = left_raw.endswith("、")
+        left_joined = normalize_subtitle_punctuation(
+            join_subtitle_tokens(token_texts[:idx]), main_language
+        ).strip()
+        right_joined = normalize_subtitle_punctuation(
+            join_subtitle_tokens(token_texts[idx:]), main_language
+        ).strip()
+        if not left_joined or not right_joined:
+            continue
+
+        score = 0.0
+
+        # 1. 長度平衡分（越接近對半切，分數越高）
+        ratio = min(left_chars, right_chars) / max(left_chars, right_chars)
+        score += 25.0 * ratio
+
+        # 2. 微停頓與隱性拉長詞加分（即使不到 0.3 秒也納入輔助）
+        try:
+            gap = max(
+                0.0,
+                float(word_items[idx].get("start_sec", 0.0))
+                - float(word_items[idx - 1].get("end_sec", 0.0)),
+            )
+            score += min(20.0, gap * 50.0)
+        except (TypeError, ValueError):
+            pass
+
+        try:
+            prev_dur = max(
+                0.0,
+                float(word_items[idx - 1].get("end_sec", 0.0))
+                - float(word_items[idx - 1].get("start_sec", 0.0)),
+            )
+            prev_chars = max(1, _non_space_char_count(left_raw))
+            if prev_dur / prev_chars >= 0.45:
+                score += 6.0
+        except (TypeError, ValueError):
+            pass
+
+        # 3. 語言別語法線索與詞界評分
+        if lang == "zh":
+            char_pos = boundary_char_pos.get(idx)
+            if internal_positions is not None and char_pos is not None:
+                if char_pos in internal_positions:
+                    # 切在 jieba 認定的詞語內部 → 重扣分，避免拆散詞彙
+                    score -= 65.0
+                else:
+                    # 落在乾淨的詞邊界上 → 適度加分，配合平衡分讓接近中點的長句也能安全切分
+                    score += 8.0
+            elif avg_token_len <= 1.3 and left_joined[-1] + right_joined[0] in _ZH_COMMON_COMPOUND_PAIRS:
+                score -= 50.0
+
+            if ends_with_dunhao:
+                score += 35.0
+            if right_joined.startswith(_ZH_BREAK_BEFORE_STRONG):
+                score += 50.0
+            elif right_joined.startswith(_ZH_BREAK_BEFORE_MEDIUM):
+                score += 30.0
+            elif right_joined.startswith(_ZH_BREAK_BEFORE_WEAK):
+                score += 12.0
+
+            if left_joined.endswith(_ZH_BREAK_AFTER_STRONG):
+                score += 45.0
+
+            if right_joined.startswith(_ZH_NO_BREAK_BEFORE):
+                score -= 55.0
+            if left_joined.endswith(_ZH_NO_BREAK_AFTER):
+                score -= 60.0
+            elif left_joined.endswith(_ZH_NO_BREAK_AFTER_WEAK):
+                score -= 35.0
+
+            # 避免拆散「數字/指示詞 + 量詞」（例如：一台、這個）
+            if (
+                re.search(r"[一兩三四五六七八九十幾這那每各某]$", left_joined)
+                and right_joined[0] in "個位件台支條張本顆種次天年個月點"
+            ):
+                score -= 55.0
+
+        elif lang == "en":
+            left_lower = left_joined.lower()
+            right_lower = right_joined.lower()
+            if right_lower.startswith(_EN_BREAK_BEFORE):
+                score += 45.0
+            last_word = left_lower.split()[-1] if left_lower.split() else ""
+            if last_word in _EN_NO_BREAK_AFTER:
+                score -= 55.0
+
+        elif lang == "ja":
+            if left_joined.endswith(_JA_BREAK_AFTER):
+                score += 40.0
+            if right_joined.startswith(_JA_NO_BREAK_BEFORE):
+                score -= 60.0
+            if left_joined.endswith(_JA_NO_BREAK_AFTER):
+                score -= 50.0
+
+        elif lang == "ko":
+            if right_joined.startswith(_KO_BREAK_BEFORE):
+                score += 45.0
+            last_word = left_joined.split()[-1] if left_joined.split() else ""
+            if last_word in _KO_NO_BREAK_AFTER:
+                score -= 50.0
+
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    return best_idx if best_score >= min_accept_score else None
+
+
+def split_word_items_by_rules(
+    word_items, main_language="🇹🇼 中文", trigger_chars=18, min_part_chars=6, _depth=0
+):
+    """針對長標點區段，遞迴使用 Python 規則評分切分；絕不改動文字或詞級時間。"""
+    if not word_items:
+        return []
+
+    full_text = join_subtitle_tokens([item.get("text", "") for item in word_items])
+    lang = _subtitle_language_for_token(main_language, full_text)
+    eff_trigger = max(trigger_chars * 2, 34) if lang == "en" else trigger_chars
+
+    total_chars = sum(_non_space_char_count(item.get("text", "")) for item in word_items)
+    if total_chars <= eff_trigger or _depth >= 6:
+        return [word_items]
+
+    split_idx = _find_best_rule_split_index(
+        word_items, main_language=main_language, min_part_chars=min_part_chars
+    )
+    if split_idx is None:
+        return [word_items]
+
+    left_items = word_items[:split_idx]
+    right_items = word_items[split_idx:]
+    return (
+        split_word_items_by_rules(
+            left_items,
+            main_language=main_language,
+            trigger_chars=trigger_chars,
+            min_part_chars=min_part_chars,
+            _depth=_depth + 1,
+        )
+        + split_word_items_by_rules(
+            right_items,
+            main_language=main_language,
+            trigger_chars=trigger_chars,
+            min_part_chars=min_part_chars,
+            _depth=_depth + 1,
+        )
+    )
+
+
+def build_subtitle_segments(
+    words, main_language="🇹🇼 中文",
+    start_offset=0.0, end_offset=0.2, gap_threshold=0.5, client=None,
+    auto_split_enabled=False, auto_split_trigger_chars=18, auto_split_min_chars=6,
+    auto_split_stats=None,
+):
+    """依 Transcribe 標點斷句；可選擇啟用自動斷句切分長句。"""
+    if not words:
+        return []
+
+    raw_segments = []
+    current = []
+    auto_split_count = 0
+
+    def append_current_segment():
+        nonlocal auto_split_count
+        if not current:
+            return
+        word_groups = (
+            split_word_items_by_rules(
+                current,
+                main_language=main_language,
+                trigger_chars=auto_split_trigger_chars,
+                min_part_chars=auto_split_min_chars,
+            )
+            if auto_split_enabled else [current.copy()]
+        )
+        auto_split_count += max(0, len(word_groups) - 1)
+        for word_group in word_groups:
+            sentence_text = join_subtitle_tokens(
+                [item.get("text", "") for item in word_group]
+            )
+            sentence_text = normalize_subtitle_punctuation(sentence_text, main_language)
+            if sentence_text:
+                raw_segments.append({
+                    "start_sec": float(word_group[0]["start_sec"]),
+                    "end_sec": float(word_group[-1]["end_sec"]),
+                    "text": traditionalize_text(sentence_text),
+                    "_tokens": [str(item.get("text", "") or "") for item in word_group],
+                    "_word_items": word_group.copy(),
+                })
+        current.clear()
+
+    for word in words:
+        token = str(word.get("text", "") or "")
+        if not token.strip():
+            continue
+
+        current.append(word)
+        context_text = "".join(str(item.get("text", "")) for item in current)
+        boundary_marks = _subtitle_boundary_marks(main_language, context_text)
+        if any(mark in token for mark in boundary_marks):
+            append_current_segment()
+
+    append_current_segment()
+
+    clean_segments = [
+        {"start_sec": seg["start_sec"], "end_sec": seg["end_sec"], "text": seg["text"]}
+        for seg in raw_segments
+    ]
+    if isinstance(auto_split_stats, dict):
+        auto_split_stats["additional_splits"] = auto_split_count
+
+    return _apply_subtitle_time_adjustments(
+        clean_segments,
+        start_offset=start_offset,
+        end_offset=end_offset,
+        gap_threshold=gap_threshold,
+    )
+
 
 def polish_subtitle_lines(client, segments, proofreading_level, custom_rules, model, main_language="中文"):
     """用 Flash 做「文字」校稿，但禁止改變字幕行數與斷行；時間軸完全沿用 Python 產生的結果。"""
@@ -798,117 +1221,237 @@ def _v7_build_char_timeline(original_words):
     return timeline
 
 
-def _v7_remap_edited_text(edited_text, original_words, start_offset=0.0,
-                          end_offset=0.2, gap_threshold=0.5,
-                          unmatched_run_threshold=5):
+def _v7_remap_edited_text(
+    edited_text, original_words, original_segments=None,
+    start_offset=0.0, end_offset=0.0, gap_threshold=0.0,
+    unmatched_run_threshold=5,
+):
     """
-    V7：使用者可同時修改文字與斷行；重新校正時只信任第一次
-    Transcribe 保存的原始 word-level timestamps。
+    以第一次 Transcribe 的字幕為基準做局部時間對應：
+    - 完全相同的行直接沿用原始 IN/OUT。
+    - 行數不變的文字微調，保留該行原始 IN/OUT。
+    - 只有斷行／合併造成行數變化的區塊，才依原始逐字時間重新定位。
+    - 不對整份字幕重新套用 offset 或 gap glue，避免未修改區域漂移。
     """
     import difflib
 
-    lines = [x.strip() for x in str(edited_text).splitlines() if x.strip()]
+    baseline = [dict(x) for x in (original_segments or [])]
+    new_lines = [x.strip() for x in str(edited_text).splitlines() if x.strip()]
+    if not baseline or not new_lines:
+        return [], 0, 0, "沒有可用的原始字幕基準資料。"
+
+    old_lines = [str(x.get("text", "")).strip() for x in baseline]
     timeline = _v7_build_char_timeline(original_words)
-    if not lines or not timeline:
-        return [], 0, 0, "沒有可用的原始字幕時間資料。"
+    if not timeline:
+        return [], 0, 0, "沒有可用的原始逐字時間資料。"
 
-    original_units = [x["unit"] for x in timeline]
-    edited_units = []
-    line_ranges = []
-    pos = 0
-    for line in lines:
-        units = _v7_units_from_text(line)
-        a = pos
-        edited_units.extend(units)
-        pos += len(units)
-        line_ranges.append((a, pos, line))
+    old_units = [_v7_units_from_text(x) for x in old_lines]
+    old_flat = [u for line in old_units for u in line]
+    raw_units = [x["unit"] for x in timeline]
 
-    matcher = difflib.SequenceMatcher(None, original_units, edited_units, autojunk=False)
-    mapping = {}
-    unknown_ranges = []
-    unmatched_count = 0
-
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+    # 將「初始字幕文字」對回原始 Transcribe 逐字時間。
+    # OpenCC／校稿造成少量字形差異時，SequenceMatcher 仍可保留其餘對應。
+    base_to_raw = {}
+    base_matcher = difflib.SequenceMatcher(
+        None, raw_units, old_flat, autojunk=False
+    )
+    for tag, i1, i2, j1, j2 in base_matcher.get_opcodes():
         if tag == "equal":
-            for oi, ej in zip(range(i1, i2), range(j1, j2)):
-                mapping[ej] = oi
-        elif tag == "replace":
+            for raw_i, base_i in zip(range(i1, i2), range(j1, j2)):
+                base_to_raw[base_i] = raw_i
+        elif tag == "replace" and i1 < i2 and j1 < j2:
             old_len, new_len = i2 - i1, j2 - j1
-            if old_len and new_len:
-                for k in range(new_len):
-                    oi = i1 + min(
-                        old_len - 1,
-                        round(k * (old_len - 1) / max(1, new_len - 1)),
-                    )
-                    mapping[j1 + k] = oi
-        elif tag == "insert":
-            if j2 > j1:
-                unknown_ranges.append((j1, j2))
-                unmatched_count += j2 - j1
+            for k in range(new_len):
+                raw_i = i1 + min(
+                    old_len - 1,
+                    round(k * (old_len - 1) / max(1, new_len - 1)),
+                )
+                base_to_raw[j1 + k] = raw_i
 
-    long_unknown = set()
-    for a, b in unknown_ranges:
-        if b - a >= unmatched_run_threshold:
-            long_unknown.update(range(a, b))
+    old_line_offsets = []
+    cursor = 0
+    for units in old_units:
+        old_line_offsets.append((cursor, cursor + len(units)))
+        cursor += len(units)
 
-    segments = []
-    for a, b, line in line_ranges:
-        mapped = [mapping[j] for j in range(a, b) if j in mapping]
-        if mapped:
-            s = timeline[min(mapped)]["start_sec"]
-            e = timeline[max(mapped)]["end_sec"]
-            estimated = False
-        else:
-            # 完全無法對應時，先暫用鄰近原始位置；稍後再看前後空檔。
-            anchor = min(len(timeline) - 1, max(0, a))
-            s = timeline[anchor]["start_sec"]
-            e = timeline[anchor]["end_sec"]
-            estimated = True
+    matcher = difflib.SequenceMatcher(
+        None, old_lines, new_lines, autojunk=False
+    )
+    result = []
+    unmatched_count = 0
+    estimated_count = 0
 
-        s = max(0.0, s - start_offset)
-        e = max(s + 0.05, e + end_offset)
-        segments.append({
-            "start_sec": s,
-            "end_sec": e,
-            "text": traditionalize_text(line),
-            "estimated": estimated,
+    def append_locked(old_index, text):
+        seg = baseline[old_index]
+        result.append({
+            "start_sec": float(seg["start_sec"]),
+            "end_sec": float(seg["end_sec"]),
+            "text": traditionalize_text(text),
+            "estimated": False,
             "unknown_text": False,
         })
 
-    unknown_segment_count = 0
-    for i, (a, b, line) in enumerate(line_ranges):
-        unknown_here = [j for j in range(a, b) if j in long_unknown]
-        if len(unknown_here) < unmatched_run_threshold:
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        old_count = i2 - i1
+        new_count = j2 - j1
+
+        if tag == "equal":
+            for oi, nj in zip(range(i1, i2), range(j1, j2)):
+                append_locked(oi, new_lines[nj])
             continue
-        # 若整句只是少量修改，不把它誤判為整段漏辨識。
-        if len(unknown_here) < max(1, (b - a) * 0.5):
+
+        # 同樣行數且文字內容有變化：視為文字微調，保留各行時間。
+        # 若區塊前後的連續文字完全相同，代表只是移動斷句位置，
+        # 即使行數相同也必須依逐字時間重新切分。
+        if old_count == new_count and old_count > 0:
+            old_joined = "".join(unit for line_units in old_units[i1:i2] for unit in line_units)
+            new_joined = "".join(
+                unit for line in new_lines[j1:j2]
+                for unit in _v7_units_from_text(line)
+            )
+            if old_joined != new_joined:
+                for oi, nj in zip(range(i1, i2), range(j1, j2)):
+                    append_locked(oi, new_lines[nj])
+                continue
+
+        if new_count == 0:
+            # 刪除整行不需要產生字幕，也不應重排其他行的時間。
             continue
 
-        unknown_segment_count += 1
-        prev_end = segments[i - 1]["end_sec"] if i > 0 else None
-        next_start = segments[i + 1]["start_sec"] if i + 1 < len(segments) else None
+        if old_count == 0:
+            # 全新插入的字幕沒有原始字級時間，只能局部估算。
+            prev_end = float(baseline[i1 - 1]["end_sec"]) if i1 > 0 else None
+            next_start = float(baseline[i1]["start_sec"]) if i1 < len(baseline) else None
+            if prev_end is not None and next_start is not None:
+                left, right = prev_end, max(prev_end + 0.05, next_start)
+            elif prev_end is not None:
+                left, right = prev_end, prev_end + 1.0
+            elif next_start is not None:
+                left, right = max(0.0, next_start - 1.0), next_start
+            else:
+                left, right = 0.0, 1.0
+            duration = max(0.05, (right - left) / new_count)
+            for k in range(new_count):
+                s = left + k * duration
+                e = left + (k + 1) * duration
+                result.append({
+                    "start_sec": s, "end_sec": e,
+                    "text": traditionalize_text(new_lines[j1 + k]),
+                    "estimated": True, "unknown_text": True,
+                })
+                estimated_count += 1
+                unmatched_count += len(_v7_units_from_text(new_lines[j1 + k]))
+            continue
 
-        if prev_end is not None and next_start is not None and next_start > prev_end + 0.2:
-            segments[i]["start_sec"] = prev_end
-            segments[i]["end_sec"] = next_start
-        elif prev_end is not None:
-            segments[i]["start_sec"] = prev_end
-            segments[i]["end_sec"] = max(prev_end + 0.5, segments[i]["end_sec"])
+        # 行數有變化：只在這個區塊內做字級對應。
+        old_block_units = [
+            unit for line_units in old_units[i1:i2] for unit in line_units
+        ]
+        new_block_units = [
+            unit for line in new_lines[j1:j2]
+            for unit in _v7_units_from_text(line)
+        ]
+        block_matcher = difflib.SequenceMatcher(
+            None, old_block_units, new_block_units, autojunk=False
+        )
+        new_to_old = {}
+        for btag, bi1, bi2, bj1, bj2 in block_matcher.get_opcodes():
+            if btag == "equal":
+                for oi, nj in zip(range(bi1, bi2), range(bj1, bj2)):
+                    new_to_old[nj] = oi
+            elif btag == "replace" and bi1 < bi2 and bj1 < bj2:
+                old_len, new_len = bi2 - bi1, bj2 - bj1
+                for k in range(new_len):
+                    oi = bi1 + min(
+                        old_len - 1,
+                        round(k * (old_len - 1) / max(1, new_len - 1)),
+                    )
+                    new_to_old[bj1 + k] = oi
+            elif btag == "insert":
+                unmatched_count += bj2 - bj1
 
-        segments[i]["estimated"] = True
-        segments[i]["unknown_text"] = True
+        # 建立此區塊原始字元的時間，缺少直接對應時使用相鄰字元估算。
+        block_base_start = old_line_offsets[i1][0]
+        block_base_end = old_line_offsets[i2 - 1][1]
+        old_to_time = {}
+        for local_old in range(len(old_block_units)):
+            global_old = block_base_start + local_old
+            raw_i = base_to_raw.get(global_old)
+            if raw_i is not None:
+                old_to_time[local_old] = timeline[raw_i]
 
-    # 保持時間軸單調、不重疊。
-    for i in range(len(segments) - 1):
-        if segments[i]["end_sec"] > segments[i + 1]["start_sec"]:
-            segments[i]["end_sec"] = segments[i + 1]["start_sec"]
-        if segments[i]["end_sec"] <= segments[i]["start_sec"]:
-            segments[i]["end_sec"] = segments[i]["start_sec"] + 0.05
-        gap = segments[i + 1]["start_sec"] - segments[i]["end_sec"]
-        if 0 <= gap < gap_threshold:
-            segments[i]["end_sec"] = segments[i + 1]["start_sec"]
+        def time_for_new(local_new):
+            local_old = new_to_old.get(local_new)
+            if local_old is not None and local_old in old_to_time:
+                return old_to_time[local_old], False
+            # 插入字元：在同一受影響區塊內，以最近可對應字元估算。
+            candidates = [
+                (abs(nj - local_new), nj, oi)
+                for nj, oi in new_to_old.items()
+                if oi in old_to_time
+            ]
+            if candidates:
+                _, _, oi = min(candidates)
+                return old_to_time[oi], True
+            return None, True
 
-    return segments, unmatched_count, unknown_segment_count, None
+        # 每一行先依其字元映射取得時間；再把整個區塊的外側邊界鎖在原始範圍。
+        new_line_ranges = []
+        pos = 0
+        for line in new_lines[j1:j2]:
+            length = len(_v7_units_from_text(line))
+            new_line_ranges.append((pos, pos + length, line))
+            pos += length
+
+        block_start = float(baseline[i1]["start_sec"])
+        block_end = float(baseline[i2 - 1]["end_sec"])
+        local_segments = []
+        for la, lb, line in new_line_ranges:
+            mapped_times = []
+            line_estimated = False
+            for char_pos in range(la, lb):
+                t, estimated = time_for_new(char_pos)
+                if t is not None:
+                    mapped_times.append(t)
+                line_estimated = line_estimated or estimated
+            if mapped_times:
+                s = min(float(t["start_sec"]) for t in mapped_times)
+                e = max(float(t["end_sec"]) for t in mapped_times)
+            else:
+                s, e = block_start, block_end
+                line_estimated = True
+            local_segments.append({
+                "start_sec": s,
+                "end_sec": e,
+                "text": traditionalize_text(line),
+                "estimated": line_estimated,
+                "unknown_text": line_estimated,
+            })
+
+        if local_segments:
+            # 第一行與最後一行保留原區塊的外側時間界線。
+            local_segments[0]["start_sec"] = block_start
+            local_segments[-1]["end_sec"] = block_end
+            # 防止映射重疊；只在本次變動區塊內處理。
+            for k in range(len(local_segments) - 1):
+                if local_segments[k]["end_sec"] > local_segments[k + 1]["start_sec"]:
+                    boundary = max(
+                        local_segments[k]["start_sec"],
+                        min(local_segments[k]["end_sec"], local_segments[k + 1]["end_sec"])
+                    )
+                    local_segments[k]["end_sec"] = boundary
+                    local_segments[k + 1]["start_sec"] = boundary
+            for seg in local_segments:
+                if seg["end_sec"] <= seg["start_sec"]:
+                    seg["end_sec"] = seg["start_sec"] + 0.05
+                if seg["estimated"]:
+                    estimated_count += 1
+                result.append(seg)
+
+    if not result:
+        return [], unmatched_count, estimated_count, "編輯後沒有可產生的字幕行。"
+
+    return result, unmatched_count, estimated_count, None
 
 
 def _v7_line_structure_changed(old_text, new_text):
@@ -917,10 +1460,12 @@ def _v7_line_structure_changed(old_text, new_text):
     new_lines = [x.strip() for x in str(new_text).splitlines() if x.strip()]
     return len(old_lines) != len(new_lines)
 
+
 def sec_to_human(sec):
     m = int(sec // 60)
     s = int(sec % 60)
     return f"{m}:{s:02d}"
+
 
 # -----------------------------
 # API Key / 主介面
@@ -984,9 +1529,9 @@ else:
         if audio_signature and previous_audio_signature and audio_signature != previous_audio_signature:
             for key in [
                 "editable_text", "editable_text_widget", "srt_data", "subtitle_words",
-                "subtitle_segments", "subtitle_original_text", "subtitle_last_calibrated_text",
+                "subtitle_segments", "subtitle_original_segments", "subtitle_original_text", "subtitle_last_calibrated_text",
                 "subtitle_confirmed_text", "subtitle_unmatched_tokens", "subtitle_unknown_segments",
-                "subtitle_download_remap_error", "match_ptr",
+                "subtitle_download_remap_error", "subtitle_raw_transcribe_chunks", "match_ptr",
             ]:
                 st.session_state.pop(key, None)
         if audio_signature:
@@ -1073,12 +1618,14 @@ else:
                     try:
                         progress = st.progress(0)
                         status = st.empty()
+                        raw_transcribe_chunks = []
                         words, chunk_count, fallback_used = transcribe_with_timestamps(
                             client,
                             audio_bytes,
                             audio_format,
                             progress_bar=progress,
                             status_box=status,
+                            raw_transcribe_chunks=raw_transcribe_chunks,
                         )
                         status.empty()
                         progress.empty()
@@ -1086,12 +1633,18 @@ else:
                         if not words:
                             raise RuntimeError("Transcribe 沒有回傳可用的 word-level timestamps。")
 
+                        auto_split_stats = {}
                         segments = build_subtitle_segments(
                             words,
-                            client=client,
-                            max_chars=subtitle_max_chars,
-                            model=FLASH_LITE_MODEL,
                             main_language=subtitle_main_language,
+                            start_offset=srt_start_offset,
+                            end_offset=srt_end_offset,
+                            gap_threshold=srt_gap_threshold,
+                            client=client,
+                            auto_split_enabled=auto_split_enabled,
+                            auto_split_trigger_chars=auto_split_trigger_chars,
+                            auto_split_min_chars=auto_split_min_chars,
+                            auto_split_stats=auto_split_stats,
                         )
                         if not segments:
                             raise RuntimeError("已取得音訊辨識結果，但沒有成功產生字幕內容。")
@@ -1111,7 +1664,12 @@ else:
                         st.session_state["editable_text_widget"] = clean_text
                         st.session_state["srt_data"] = srt_data
                         st.session_state["subtitle_words"] = words
+                        st.session_state["subtitle_raw_transcribe_chunks"] = raw_transcribe_chunks
                         st.session_state["subtitle_segments"] = segments
+                        # 保留第一次 Transcribe 完成後的字幕時間基準，後續編輯永遠不覆寫。
+                        st.session_state["subtitle_original_segments"] = [
+                            dict(seg) for seg in segments
+                        ]
                         st.session_state["subtitle_original_text"] = clean_text
                         st.session_state["subtitle_last_calibrated_text"] = clean_text
                         st.session_state["subtitle_confirmed_text"] = clean_text
@@ -1123,6 +1681,15 @@ else:
                             st.warning("⚠️ 字幕已建立，但部分時間點可能需要人工確認。")
                         else:
                             st.success("✅ 已成功建立字幕檔")
+                        if auto_split_enabled:
+                            st.info(
+                                f"✂️ 已為超過 {auto_split_trigger_chars} 字的長句自動新增 "
+                                f"{auto_split_stats.get('additional_splits', 0)} 個斷句點。"
+                            )
+                        else:
+                            st.info(
+                                "✂️ 目前未啟用自動斷句；若有過長句子，可使用「📝 長句批次斷句」手動調整。"
+                            )
                     except Exception as e:
                         st.error(f"影視字幕處理失敗：{e}")
 
@@ -1202,6 +1769,64 @@ else:
                         st.success("✅ 已完成處理")
                     except Exception as e:
                         st.error(f"發生錯誤：{e}")
+
+        # 影視字幕專用輔助工具列（位於尋找與取代上方）
+        if task_mode == "逐字稿" and output_mode == "影視字幕" and st.session_state.get("subtitle_words"):
+            tool_col1, tool_col2 = st.columns(2)
+            with tool_col1:
+                if st.button(
+                    "📝 長句批次斷句",
+                    help="挑出過長的字幕逐句檢視，手動按 Enter 斷句。",
+                    use_container_width=True,
+                ):
+                    _render_batch_split_dialog(subtitle_main_language)
+                elif st.session_state.get("batch_split_started"):
+                    _render_batch_split_dialog(subtitle_main_language)
+            with tool_col2:
+                if st.button(
+                    "🔄 依設定重新自動斷句",
+                    help="套用左側最新的字幕與斷句設定重新切分，不會重新辨識音檔，但會覆蓋目前文字區的修改。",
+                    use_container_width=True,
+                ):
+                    with st.spinner("🔄 正在依目前設定重新斷句…"):
+                        cached_words = st.session_state.get("subtitle_words", [])
+                        re_split_stats = {}
+                        new_segments = build_subtitle_segments(
+                            cached_words,
+                            main_language=subtitle_main_language,
+                            start_offset=srt_start_offset,
+                            end_offset=srt_end_offset,
+                            gap_threshold=srt_gap_threshold,
+                            client=client,
+                            auto_split_enabled=auto_split_enabled,
+                            auto_split_trigger_chars=auto_split_trigger_chars,
+                            auto_split_min_chars=auto_split_min_chars,
+                            auto_split_stats=re_split_stats,
+                        )
+                        for seg in new_segments:
+                            seg["text"] = apply_simple_subtitle_rules(seg["text"], custom_rules_input)
+                        new_segments = polish_subtitle_lines(
+                            client, new_segments, proofreading_level, custom_rules_input, FLASH_LITE_MODEL, subtitle_main_language
+                        )
+                        for seg in new_segments:
+                            seg["text"] = normalize_subtitle_punctuation(seg["text"], subtitle_main_language)
+
+                        new_clean_text = "\n".join(seg["text"] for seg in new_segments)
+                        st.session_state["editable_text"] = new_clean_text
+                        st.session_state["editable_text_widget"] = new_clean_text
+                        st.session_state["srt_data"] = segments_to_srt(new_segments)
+                        st.session_state["subtitle_segments"] = new_segments
+                        st.session_state["subtitle_original_segments"] = [dict(seg) for seg in new_segments]
+                        st.session_state["subtitle_original_text"] = new_clean_text
+                        st.session_state["subtitle_last_calibrated_text"] = new_clean_text
+                        st.session_state["subtitle_confirmed_text"] = new_clean_text
+                        st.session_state["subtitle_unmatched_tokens"] = 0
+                        st.session_state["subtitle_unknown_segments"] = 0
+                        st.session_state["subtitle_download_remap_error"] = ""
+                        st.session_state["batch_split_started"] = False
+                        st.session_state["match_ptr"] = 0
+                        st.rerun()
+
         # 尋找與取代工具
         with st.expander("🔍 尋找與取代", expanded=False):
             f_col1, f_col2 = st.columns(2)
@@ -1217,17 +1842,17 @@ else:
 
                 if "match_ptr" not in st.session_state:
                     st.session_state["match_ptr"] = 0
-                
+
                 if st.session_state["match_ptr"] >= total_matches:
                     st.session_state["match_ptr"] = 0
 
                 ptr = st.session_state["match_ptr"]
-                
+
                 start_idx = matches[ptr]
                 snippet_start = max(0, start_idx - 15)
                 snippet_end = min(len(current_text), start_idx + len(find_text) + 15)
                 snippet = current_text[snippet_start:snippet_end].replace("\n", " ")
-                
+
                 st.caption(f"找到 {total_matches} 個符合（目前第 {ptr + 1} 個）｜ 📍 前後文預覽：`...{snippet}...`")
 
                 b1, b2, b3, b4 = st.columns(4)
@@ -1282,7 +1907,7 @@ else:
 
             if subtitle_dirty:
                 st.session_state["subtitle_download_remap_error"] = st.session_state.get("subtitle_download_remap_error", "")
-                st.info("💡 **💡 請先按「確認修改」，再下載字幕檔。**")
+                st.info("💡 **請先按「確認修改」，再下載字幕檔。**")
 
             confirm_clicked = st.button(
                 "✓ 確認修改",
@@ -1294,9 +1919,11 @@ else:
                 remapped, unmatched, unknown_count, remap_error = _v7_remap_edited_text(
                     current_edited,
                     st.session_state.get("subtitle_words", []),
-                    start_offset=srt_start_offset,
-                    end_offset=srt_end_offset,
-                    gap_threshold=srt_gap_threshold,
+                    original_segments=st.session_state.get("subtitle_original_segments", []),
+                    # 初始字幕已經套用過滑桿；局部重算不可再次套用，避免累積偏移。
+                    start_offset=0.0,
+                    end_offset=0.0,
+                    gap_threshold=0.0,
                     unmatched_run_threshold=5,
                 )
                 st.session_state["subtitle_download_remap_error"] = remap_error or ""
@@ -1369,6 +1996,26 @@ else:
                         disabled=not srt_confirmed,
                     )
 
+                raw_chunks = st.session_state.get("subtitle_raw_transcribe_chunks", [])
+                if raw_chunks:
+                    raw_json = json.dumps(
+                        {
+                            "model": TRANSCRIBE_MODEL,
+                            "chunk_count": len(raw_chunks),
+                            "chunks": raw_chunks,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                    st.download_button(
+                        label="🧾 下載 Transcribe 原始資料 (.json)",
+                        data=raw_json,
+                        file_name="transcribe_raw.json",
+                        mime="application/json",
+                        use_container_width=True,
+                        help="包含每個音訊分段的完整 Transcribe 回應與分段起始偏移，可用於檢查逐字時間標註。",
+                    )
+
             # 一般模式：TXT +（視情況）Markdown
             else:
 
@@ -1410,4 +2057,3 @@ else:
                             mime="text/plain",
                             use_container_width=True,
                         )
-
